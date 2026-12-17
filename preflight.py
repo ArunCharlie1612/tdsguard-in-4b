@@ -64,14 +64,14 @@ try:
     who = HfApi().whoami()
     report(True, f"logged in as '{who['name']}'  (use this as --hf-user)")
 except Exception:
-    report(False, "Hugging Face login", "export HF_TOKEN=hf_...   (huggingface.co/settings/tokens, type Write)")
+    report(False, "Hugging Face login", "optional now: publish.py will ask for your Write token (huggingface.co/settings/tokens)")
 
 print("\nKaggle (publish)")
 try:
     from kagglehub.config import get_kaggle_credentials
 
     report(get_kaggle_credentials() is not None, "Kaggle credentials found",
-           "Kaggle -> Settings -> API -> Create New Token, then: export KAGGLE_API_TOKEN=<token>  (or ~/.kaggle/kaggle.json)")
+           "optional now: publish.py will ask for your API token (Kaggle -> Settings -> API -> Create New Token)")
 except Exception as e:
     report(False, f"Kaggle credentials readable ({e})", "check ~/.kaggle/kaggle.json")
 
