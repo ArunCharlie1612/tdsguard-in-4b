@@ -60,8 +60,14 @@ def main():
     win = pct(a.win_rate if a.win_rate is not None else st.get("best_win_rate"))
     credits = a.credits_expand or st.get("expand_credits") or "n/a"
     rows = a.clean_rows or st.get("final_rows") or (sum(1 for _ in open(FINAL_FILE)) if os.path.exists(FINAL_FILE) else "n/a")
-    kept, total = st.get("kept_expanded"), st.get("total_expanded")
-    gate_note = f"{kept} of {total} Adaption-expanded rows passed the gate" if kept is not None else "expanded rows were gated"
+    kept = st.get("kept_expanded")
+    generated = st.get("expand_similar_rows") or st.get("total_expanded")
+    gate_note = f"{kept} of {generated} Expand-generated rows passed the gate" if kept is not None else "expanded rows were gated"
+    gate_short = (f"{generated} generated rows, {kept} passed my deterministic gate" if kept is not None
+                  else "deterministically gated")
+    lesson = (f"\nWhat I learned: the Adaption app reported an Adaptive Data gain of {a.adaptive_gain} on my already-verified "
+              "seed set, so I kept my verified labels as ground truth and used Expand rows only after a gate.\n"
+              if a.adaptive_gain else "")
     if a.adaptive_gain:
         gate_note += (f"; the Adaption app reported an Adaptive Data gain of {a.adaptive_gain} for this run, so verified seed "
                       "labels remain the ground truth and Expand rows are used only after the deterministic gate")
@@ -175,19 +181,33 @@ Additional URL: {a.viz_url or a.kaggle_notebook_url or '(Visualize collection or
 Kaggle notebook: {a.kaggle_notebook_url or '(paste after publishing)'}
 LinkedIn: {a.linkedin_url or '(paste after posting)'}
 
-## LinkedIn post
-Just shipped {title}, an open-weight model built end-to-end on @Adaption for the Adaptive Intelligence
-Challenge hosted by @HackCulture! With India's move to Section 393 of the Income-tax Act, 2025 for FY 2026-27,
-general models often use outdated TDS rules or break JSON on messy vendor bills.
-Built with: Adaptive Data + Blueprint + Expand (quality-gated), Visualize (class-balance audit), AutoScientist
-({a.base_model.split('/')[-1]} LoRA) + a deterministic Grounding Guard / statutory engine.
-Holdout ({n} unseen invoices, Kaggle GPU, greedy decoding):
-Exact statutory TDS: {b['exact_statutory_tds_pct']}% -> {d['exact_statutory_tds_pct']}% ({gain:+} pp)
-Valid JSON: {b['valid_json_pct']}% -> {d['valid_json_pct']}%
-Hugging Face: {hf}
+## LinkedIn post (attach a screenshot: the Adaption Visualize chart or the results table)
+India's TDS rulebook changed on 1 April 2026: the Income-tax Act, 2025 replaced the 1961 Act. The old section names (194C, 194J, 194H, 194I, 194T) became Section 393 with 4-digit payment codes (1006, 1023, 1027, 1067...), and several thresholds moved (194J Rs 50,000, 194H Rs 20,000, partner remuneration Rs 20,000).
+
+The hard parts for an accounts-payable team: telling 194C from 194J, keeping GST out of the TDS base, applying the 20% rate for a missing or invalid PAN, and getting clean structured data out of messy English/Hinglish invoices.
+
+So I built {title} for the Adaptive Intelligence Challenge by @Adaption x @HackCulture:
+- A {a.base_model.split('/')[-1]} LoRA, fine-tuned with Adaption AutoScientist, turns an invoice or AP message into a strict 7-field JSON
+- A deterministic Grounding Guard rejects any PAN or amount that is not literally in the source text
+- A deterministic FY 2026-27 rules engine maps it to the Section 393 code, rate, TDS amount and audit flags
+
+Built on the Adaption stack: Adaptive Data + Blueprint + Expand ({gate_short}), Visualize for a class-balance audit, and AutoScientist.
+
+Results on {n} unseen invoices (different vendors and document templates, Kaggle GPU, greedy decoding):
+- Exact TDS (payment code + rate + amount): {b['exact_statutory_tds_pct']}% -> {d['exact_statutory_tds_pct']}% ({gain:+} pp, McNemar p={p:.1e})
+- Valid JSON: {b['valid_json_pct']}% -> {d['valid_json_pct']}%
+{lesson}
+Limits: synthetic data, research prototype, not tax advice.
+
+Model: {hf}
 Kaggle: {kg}
-GitHub: {gh}
+Code: {gh}
+
 #AdaptiveIntelligenceChallenge #AdaptionLabs #HackCulture #OpenWeights #FineTuning #AI #FinTechIndia
+
+## X (Twitter) post (optional)
+{title}: {a.base_model.split('/')[-1]} LoRA + a deterministic Section 393 engine for India's FY26-27 TDS rules, built on @adaption_ai for #AdaptiveIntelligenceChallenge. Exact TDS accuracy {b['exact_statutory_tds_pct']}% -> {d['exact_statutory_tds_pct']}% on {n} unseen invoices.
+{hf} {gh}
 """
     with open("SUBMISSION.md", "w", encoding="utf-8") as f:
         f.write(sub)
