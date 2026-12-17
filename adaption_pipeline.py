@@ -490,11 +490,36 @@ def cmd_train(model_id: str, voucher, max_iterations: int, yes: bool) -> None:
     print("Track it with:  caffeinate -i python adaption_pipeline.py wait")
 
 
+def find_latest_run(client):
+    """Most recent usable AutoScientist run on this account (covers runs started from the web app)."""
+    state = load_state()
+    ds = state.get("train_dataset_id")
+    runs = client.autoscientist.list(limit=20, **({"dataset_id": ds} if ds else {})).runs
+    if not runs and ds:
+        runs = client.autoscientist.list(limit=20).runs
+    runs = sorted(runs, key=lambda r: r.created_at, reverse=True)
+    for r in runs[:5]:
+        print(f"  run {r.id}: {r.model} status={r.status} iteration={int(r.iterations_completed)}/"
+              f"{int(r.max_iterations)} dataset={r.dataset_id} created={r.created_at.isoformat(timespec='minutes')}")
+    usable = [r for r in runs if r.status in ("pending", "running", "succeeded")]
+    if not usable:
+        return None
+    if ds and usable[0].dataset_id != ds:
+        print(f"WARNING: this run trained on dataset {usable[0].dataset_id}, not your 1,517-row set ({ds}). "
+              "Tell me, so the row counts in the report can be corrected.")
+    return usable[0].id
+
+
 def cmd_wait(run_id) -> None:
     client = get_client()
     run_id = run_id or load_state().get("autoscientist_run_id")
     if not run_id:
-        raise SystemExit("No run id known. Usage: python adaption_pipeline.py wait RUN_ID")
+        print("No run id saved; looking for your latest AutoScientist run (for example one started in the web app) ...")
+        run_id = find_latest_run(client)
+        if not run_id:
+            raise SystemExit("No AutoScientist run found on this account. Launch one with: python adaption_pipeline.py train")
+        save_state(autoscientist_run_id=run_id)
+        print(f"Using run {run_id}.")
     start = time.time()
     while True:
         run = client.autoscientist.get(run_id)
