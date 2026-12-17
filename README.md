@@ -51,5 +51,13 @@ The holdout (`data/holdout_eval.jsonl`) uses vendors and document templates neve
 uploaded to Adaption. Adaption-expanded rows are kept only if they pass schema, grounding, label-consistency and
 8-gram holdout-decontamination checks; verified seed rows always take precedence.
 
+## Status (17 Dec 2026, submission time)
+Done: deterministic FY 2026-27 rules engine and Grounding Guard; 1,200 verified seed rows and a 200-row disjoint
+holdout; Adaption Adaptive Data + Blueprint + Expand (600 generated rows, 318 passed the deterministic quality gate);
+1,517-row training set uploaded to Adaption.
+
+In progress: Adaption AutoScientist fine-tuning of Qwen/Qwen3.5-2B (LoRA, 2 iterations, no extra augmentation) on that
+set. Evaluation numbers are deliberately not reported until the base-vs-adapted holdout run has actually been done.
+
 ## Results
 Generated from `summary_*.json` and `predictions_*.jsonl` by `make_report.py` (see `SUBMISSION.md` and the model card).
