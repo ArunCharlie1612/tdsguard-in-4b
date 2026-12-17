@@ -5,6 +5,7 @@
     python adaption_pipeline.py gate                                   free, local: quality gate -> data/final_verified_sft.jsonl
     python adaption_pipeline.py train    [--model M] [--voucher CODE]  upload final set + launch AutoScientist
     python adaption_pipeline.py wait     [RUN_ID]                      show progress, then download best-checkpoint/
+    python adaption_pipeline.py go                                     train + wait in one step (asks for the key, then YES)
 
 Requires ADAPTION_API_KEY in the environment.
 """
@@ -541,7 +542,7 @@ def cmd_wait(run_id) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=["estimate", "expand", "gate", "train", "wait"])
+    ap.add_argument("command", choices=["estimate", "expand", "gate", "train", "wait", "go"])
     ap.add_argument("run_id", nargs="?", help="AutoScientist run id (wait only; defaults to the last launched run)")
     ap.add_argument("--similar-rows", type=int, default=600)
     ap.add_argument("--model", default="Qwen/Qwen3.5-2B")
@@ -560,6 +561,10 @@ def main() -> None:
             cmd_gate()
         elif a.command == "train":
             cmd_train(a.model, a.voucher, a.max_iterations, a.yes)
+        elif a.command == "go":
+            cmd_train(a.model, a.voucher, a.max_iterations, a.yes)
+            if load_state().get("autoscientist_run_id"):
+                cmd_wait(None)
         else:
             cmd_wait(a.run_id)
     except KeyboardInterrupt:
