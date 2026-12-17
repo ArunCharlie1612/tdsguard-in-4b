@@ -1,0 +1,10 @@
+.venv/
+.vscode/
+__pycache__/
+data/adaption_state.json
+best-checkpoint/
+best-checkpoint.tgz
+kaggle_bundle/
+*_smoke.json
+*_smoke.jsonl
+.DS_Store

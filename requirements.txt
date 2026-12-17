@@ -1,0 +1,6 @@
+# Local machine: Adaption pipeline, dataset build, report, publishing.
+# (GPU/eval packages live in requirements-eval.txt and are only needed on Kaggle.)
+adaption>=0.21
+huggingface_hub
+kagglehub
+scipy

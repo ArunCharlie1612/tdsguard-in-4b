@@ -1,0 +1,440 @@
+"""Credit-safe, resumable Adaption pipeline. Every step that spends credits asks for confirmation.
+
+    python adaption_pipeline.py estimate [--similar-rows 600]          free: upload 200 seed rows, print credit quote
+    python adaption_pipeline.py expand   [--similar-rows 600]          SPENDS CREDITS once; re-running resumes (never re-charges)
+    python adaption_pipeline.py gate                                   free, local: quality gate -> data/final_verified_sft.jsonl
+    python adaption_pipeline.py train    [--model M] [--voucher CODE]  upload final set + launch AutoScientist
+    python adaption_pipeline.py wait     [RUN_ID]                      show progress, then download best-checkpoint/
+
+Requires ADAPTION_API_KEY in the environment.
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import sys
+import tarfile
+import time
+from collections import Counter
+
+from tds_engine import SYSTEM_BLUEPRINT, grounding_guard, parse_model_json, validate_extraction
+
+SEED_FILE = "data/seeds_adapt_200.jsonl"
+SEED_ROWS = 200
+TRAIN_SEEDS = "data/seeds_train.jsonl"
+HOLDOUT_FILE = "data/holdout_eval.jsonl"
+EXPANDED_FILE = "data/adaption_expanded.jsonl"
+FINAL_FILE = "data/final_verified_sft.jsonl"
+STATE_FILE = "data/adaption_state.json"
+CHECKPOINT_TGZ = "best-checkpoint.tgz"
+CHECKPOINT_DIR = "best-checkpoint"
+COLUMN_MAPPING = {"prompt": "prompt", "completion": "completion"}
+# Prompt rephrasing is off so exact INR amounts and PANs are never altered.
+RECIPES = {"recipes": {"prompt_rephrase": False}}
+BRAND = {"blueprint": SYSTEM_BLUEPRINT}
+POLL_SECONDS = 20
+# The server reports more statuses than the SDK's type lists (e.g. 'ready', 'awaiting_column_selection').
+DONE_STATUSES = {"succeeded", "ready", "completed"}
+FAILED_STATUSES = {"failed", "error", "cancelled"}
+NEEDS_INPUT_STATUSES = {"awaiting_input", "awaiting_column_selection"}
+
+PAN_LIKE = re.compile(r"\b[A-Z]{5}[0-9]{4}[A-Z]\b")
+LDC_MENTION = re.compile(r"lower deduction|section 197|u/s 197", re.IGNORECASE)
+
+
+def get_client():
+    if not os.environ.get("ADAPTION_API_KEY"):
+        raise SystemExit(
+            "ADAPTION_API_KEY is not set.\n"
+            "Create one in the Adaption app (Settings -> API keys), then in THIS terminal run:\n"
+            '  export ADAPTION_API_KEY="pt_live_..."'
+        )
+    from adaption import Adaption
+
+    return Adaption()
+
+
+def load_state() -> dict:
+    if os.path.exists(STATE_FILE):
+        with open(STATE_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    return {}
+
+
+def save_state(**kw) -> None:
+    st = load_state()
+    st.update(kw)
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(st, f, indent=2)
+
+
+def sha256_file(path: str) -> str:
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def confirm(question: str, yes: bool) -> bool:
+    return yes or input(f"{question} Type YES to continue: ").strip() == "YES"
+
+
+def wait_ingestion(client, dataset_id: str, accept=DONE_STATUSES, timeout: int = 900) -> int:
+    """Wait until the uploaded dataset reaches an accepted status and reports a row count."""
+    start, last = time.time(), None
+    while time.time() - start < timeout:
+        st = client.datasets.get_status(dataset_id)
+        if st.status in FAILED_STATUSES:
+            raise RuntimeError(f"Ingestion failed: {st.error_data}")
+        if st.row_count is not None and st.status in accept:
+            print(f"Dataset {dataset_id} ready (status '{st.status}') with {st.row_count} rows.")
+            return st.row_count
+        if st.status != last:
+            print(f"  waiting for dataset: status={st.status} rows={st.row_count}")
+            last = st.status
+        time.sleep(min(5, POLL_SECONDS))
+    raise TimeoutError(f"Dataset {dataset_id} did not reach {sorted(accept)} within {timeout}s (last status: {last}).")
+
+
+def wait_dataset(client, dataset_id: str, min_rows=None, timeout: int = 3600):
+    """Poll until the dataset run finishes.
+
+    A just-launched run can briefly still report the previous finished state, so success only counts
+    once the run was seen active, the row count grew past min_rows, or two minutes have passed.
+    """
+    start = time.time()
+    seen_active = False
+    while True:
+        st = client.datasets.get_status(dataset_id)
+        elapsed = time.time() - start
+        if st.status in FAILED_STATUSES:
+            raise RuntimeError(f"Dataset run failed: {st.error_data}")
+        if st.status not in DONE_STATUSES and st.status not in NEEDS_INPUT_STATUSES:
+            seen_active = True
+        grew = min_rows is None or (st.row_count or 0) >= min_rows
+        if st.status in DONE_STATUSES and (seen_active or grew or elapsed > 120):
+            return st
+        if st.status in NEEDS_INPUT_STATUSES and elapsed > 300:
+            raise RuntimeError(f"Dataset still shows '{st.status}' after 5 minutes. If the Adaption app shows the run "
+                               "in progress, re-run this same command later to resume (no extra charge).")
+        if elapsed > timeout:
+            raise TimeoutError(f"Dataset {dataset_id} still not finished after {timeout}s.")
+        pct = st.progress.percent if st.progress else None
+        print(f"  [{int(elapsed) // 60:02d}:{int(elapsed) % 60:02d}] status={st.status} progress={pct}% rows={st.row_count}")
+        time.sleep(POLL_SECONDS)
+
+
+def upload_for_training(client, path: str) -> str:
+    """Upload so AutoScientist can train on the file as-is.
+
+    The server calls this mode 'passthrough' (the SDK still documents it as 'raw'), so try both spellings.
+    """
+    import adaption
+
+    attempts = [("passthrough", COLUMN_MAPPING), ("passthrough", None), ("raw", COLUMN_MAPPING)]
+    last_error = None
+    for mode, mapping in attempts:
+        kwargs = {"processing_mode": mode}
+        if mapping:
+            kwargs["column_mapping"] = mapping
+        try:
+            return client.datasets.upload_file(path, **kwargs).dataset_id
+        except adaption.APIStatusError as e:
+            print(f"  upload with processing_mode={mode!r}{' + column_mapping' if mapping else ''} rejected: {e.message}")
+            last_error = e
+    raise last_error
+
+
+def upload_cached(client, path: str, key: str, for_training: bool = False) -> str:
+    """Upload path once; reuse the dataset while the file content is unchanged."""
+    st = load_state()
+    sha = sha256_file(path)
+    if st.get(f"{key}_id") and st.get(f"{key}_sha") == sha:
+        return st[f"{key}_id"]
+    print(f"Uploading {path} ...")
+    if for_training:
+        ds_id = upload_for_training(client, path)
+        wait_ingestion(client, ds_id, accept=DONE_STATUSES, timeout=300)
+    else:
+        ds_id = client.datasets.upload_file(path).dataset_id
+        wait_ingestion(client, ds_id, accept=DONE_STATUSES | NEEDS_INPUT_STATUSES)
+    save_state(**{f"{key}_id": ds_id, f"{key}_sha": sha})
+    return ds_id
+
+
+def adapt_kwargs(similar_rows: int) -> dict:
+    kw = dict(column_mapping=COLUMN_MAPPING, recipe_specification=RECIPES, brand_controls=BRAND)
+    if similar_rows > 0:
+        kw["expand"] = {"similar_rows": similar_rows}
+    return kw
+
+
+def cmd_estimate(similar_rows: int) -> None:
+    client = get_client()
+    ds_id = upload_cached(client, SEED_FILE, "seed_dataset")
+    est = client.datasets.adapt(ds_id, estimate=True, **adapt_kwargs(similar_rows))
+    print(f"\n[ESTIMATE] Adaptive Data + Blueprint + Expand(+{similar_rows}): "
+          f"{est.estimated_credits_consumed} credits, ~{est.estimated_minutes} min")
+    print("Compare with your credit balance in the Adaption app. Nothing has been charged.")
+    print("If it is too high, re-run with a smaller --similar-rows (e.g. 300).")
+
+
+def finish_expand(client, out_id: str, similar_rows: int) -> None:
+    print(f"Waiting for dataset {out_id}; leave this terminal open (it is safe to Ctrl-C and re-run later) ...")
+    wait_dataset(client, out_id, min_rows=SEED_ROWS + 1 if similar_rows > 0 else None)
+    client.datasets.download(out_id, file_format="jsonl").write_to_file(EXPANDED_FILE)
+    with open(EXPANDED_FILE, encoding="utf-8") as f:
+        rows = [json.loads(line) for line in f if line.strip()]
+    print(f"Saved {EXPANDED_FILE}: {len(rows)} rows; columns: {sorted(rows[0]) if rows else []}")
+    if similar_rows > 0 and len(rows) <= SEED_ROWS:
+        print("WARNING: the download has no extra rows. Wait a minute and re-run this command to download again.")
+    print(f"Open dataset {out_id} in Adaption Visualize now (charts for the LinkedIn post).")
+    print("Next: python adaption_pipeline.py gate")
+
+
+def cmd_expand(similar_rows: int, force: bool, yes: bool) -> None:
+    state = load_state()
+    prior = state.get("expanded_dataset_id")
+    client = get_client()
+    if prior and not force:
+        print(f"Expand was already launched (dataset {prior}); resuming WITHOUT charging again.")
+        return finish_expand(client, prior, state.get("expand_similar_rows", similar_rows))
+    ds_id = upload_cached(client, SEED_FILE, "seed_dataset")
+    est = client.datasets.adapt(ds_id, estimate=True, **adapt_kwargs(similar_rows))
+    print(f"[ESTIMATE] {est.estimated_credits_consumed} credits, ~{est.estimated_minutes} min.")
+    if not confirm("This will spend credits.", yes):
+        raise SystemExit("Aborted before spending credits.")
+    run = client.datasets.adapt(ds_id, **adapt_kwargs(similar_rows))
+    out_id = run.dataset_id or ds_id
+    save_state(expanded_dataset_id=out_id, expand_run_id=run.run_id,
+               expand_credits=est.estimated_credits_consumed, expand_similar_rows=similar_rows)
+    print(f"Started (run {run.run_id}, dataset {out_id}).")
+    finish_expand(client, out_id, similar_rows)
+
+
+def ngrams(text: str, n: int = 8) -> set:
+    toks = text.lower().split()
+    return set(tuple(toks[i:i + n]) for i in range(max(0, len(toks) - n + 1)))
+
+
+def pick(row: dict, *names: str) -> str:
+    for n in names:
+        v = row.get(n)
+        if isinstance(v, str) and v.strip():
+            return v
+    return ""
+
+
+def num_str(v) -> str:
+    return str(int(v)) if float(v).is_integer() else f"{v:.2f}".rstrip("0").rstrip(".")
+
+
+def label_consistency(doc: str, p: dict) -> list:
+    """Cheap deterministic checks that catch LLM-generated labels the schema/grounding checks miss."""
+    issues = []
+    norm = doc.replace(",", "")
+    if p["gst_amount_inr"] > 0 and num_str(p["base_amount_inr"] + p["gst_amount_inr"]) not in norm:
+        issues.append("total_mismatch")
+    if p["prior_fy_paid_inr"] > 0 and num_str(p["prior_fy_paid_inr"]) not in norm:
+        issues.append("prior_ungrounded")
+    if p["pan"] is None and PAN_LIKE.search(doc):
+        issues.append("missed_pan")
+    if bool(LDC_MENTION.search(doc)) != (p["ldc_rate_pct"] is not None):
+        issues.append("ldc_mismatch")
+    return issues
+
+
+def cmd_gate() -> str:
+    holdout_grams = []
+    with open(HOLDOUT_FILE, encoding="utf-8") as f:
+        for line in f:
+            holdout_grams.append(ngrams(json.loads(line)["raw_doc"]))
+
+    kept, seen = [], set()
+    # Verified gold seeds come first so a regenerated copy of a seed prompt can never replace its gold label.
+    with open(TRAIN_SEEDS, encoding="utf-8") as f:
+        for line in f:
+            row = json.loads(line)
+            if row["prompt"] not in seen:
+                seen.add(row["prompt"])
+                kept.append({"prompt": row["prompt"], "completion": row["completion"]})
+    n_seeds = len(kept)
+
+    stats = Counter()
+    if os.path.exists(EXPANDED_FILE):
+        with open(EXPANDED_FILE, encoding="utf-8") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                stats["total_expanded"] += 1
+                row = json.loads(line)
+                prompt = next((row[n] for n in ("enhanced_prompt", "prompt", "original_prompt")
+                               if isinstance(row.get(n), str) and "Document:\n" in row[n]), "")
+                if not prompt:
+                    stats["rejected_format"] += 1
+                    continue
+                doc = prompt.split("Document:\n", 1)[1].strip()
+                # Re-anchor on the canonical blueprint so train and eval prompt formats match exactly.
+                prompt = f"{SYSTEM_BLUEPRINT}\n\nDocument:\n{doc}"
+                parsed = parse_model_json(pick(row, "enhanced_completion", "completion"))
+                ok, _ = validate_extraction(parsed)
+                if not ok:
+                    stats["rejected_schema"] += 1
+                    continue
+                if not grounding_guard(doc, parsed)[0]:
+                    stats["rejected_grounding"] += 1
+                    continue
+                if label_consistency(doc, parsed):
+                    stats["rejected_label_consistency"] += 1
+                    continue
+                grams = ngrams(doc)
+                leaks = bool(grams) and any(len(grams & hg) / max(1, len(grams | hg)) > 0.35 for hg in holdout_grams)
+                if prompt in seen or leaks:
+                    stats["rejected_dup_or_leak"] += 1
+                    continue
+                seen.add(prompt)
+                kept.append({"prompt": prompt, "completion": json.dumps(parsed, ensure_ascii=False)})
+                stats["kept_expanded"] += 1
+    else:
+        print(f"NOTE: {EXPANDED_FILE} not found; using the {n_seeds} verified seed rows only.")
+
+    with open(FINAL_FILE, "w", encoding="utf-8") as f:
+        for r in kept:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+    cats = Counter(json.loads(r["completion"])["payment_category"] for r in kept)
+    print("Quality gate:", json.dumps(dict(stats), indent=2))
+    print(f"Final training set: {FINAL_FILE} = {n_seeds} verified seeds + {stats['kept_expanded']} expanded = {len(kept)} rows")
+    print("Class balance:", dict(sorted(cats.items())))
+    save_state(final_rows=len(kept), kept_expanded=stats["kept_expanded"], total_expanded=stats["total_expanded"])
+    return FINAL_FILE
+
+
+def download_checkpoint(client, run_id: str) -> None:
+    with client.autoscientist.with_streaming_response.download(run_id) as resp:
+        resp.stream_to_file(CHECKPOINT_TGZ)
+    shutil.rmtree(CHECKPOINT_DIR, ignore_errors=True)
+    os.makedirs(CHECKPOINT_DIR)
+    with tarfile.open(CHECKPOINT_TGZ) as tf:
+        try:
+            tf.extractall(CHECKPOINT_DIR, filter="data")
+        except TypeError:  # Python without extraction filters
+            tf.extractall(CHECKPOINT_DIR)
+    entries = os.listdir(CHECKPOINT_DIR)
+    inner = os.path.join(CHECKPOINT_DIR, entries[0]) if len(entries) == 1 else None
+    if inner and os.path.isdir(inner) and "adapter_config.json" not in entries:
+        for name in os.listdir(inner):
+            shutil.move(os.path.join(inner, name), CHECKPOINT_DIR)
+        os.rmdir(inner)
+    print(f"Extracted to {CHECKPOINT_DIR}/: {sorted(os.listdir(CHECKPOINT_DIR))}")
+    if not os.path.exists(os.path.join(CHECKPOINT_DIR, "adapter_config.json")):
+        print("WARNING: no adapter_config.json found. This may not be a LoRA adapter; check the file list above.")
+
+
+def cmd_train(model_id: str, voucher, max_iterations: int, yes: bool) -> None:
+    if not os.path.exists(FINAL_FILE):
+        raise SystemExit(f"{FINAL_FILE} not found. Run: python adaption_pipeline.py gate")
+    client = get_client()
+    ids = [m.id for m in client.autoscientist.list_models().models]
+    print("AutoScientist models offered:", ", ".join(ids))
+    match = [i for i in ids if i.lower() == model_id.lower()]
+    if not match:
+        raise SystemExit(f"{model_id} is not in that list. Re-run with --model <exact id from the list>.")
+    model_id = match[0]
+
+    st = load_state()
+    if st.get("expanded_dataset_id") and not st.get("kept_expanded"):
+        print("WARNING: Expand has run, but no expanded rows are in the training set. "
+              "If you have not run `gate` since Expand finished, press Ctrl-C and run it first.")
+    ds_id = upload_cached(client, FINAL_FILE, "train_dataset", for_training=True)
+    print(f"Training dataset {ds_id} ({st.get('final_rows', '?')} rows). Open it in Adaption Visualize for class-balance charts.")
+    try:
+        rec = client.autoscientist.recommend_hyperparams(dataset_id=ds_id, model=model_id)
+        print("Planned hyperparameters:", rec.hyperparams.model_dump(exclude_none=True) if rec.hyperparams else rec)
+    except Exception as e:  # informational only
+        print(f"(could not fetch recommended hyperparameters: {e})")
+
+    print("Tip: the web app shows the exact credit/voucher total in its Step 5 Order Summary before launch.")
+    if not confirm(f"Launch AutoScientist on {model_id} (zero extra augmentation, max_iterations={max_iterations}).", yes):
+        print(f"Not launched. You can launch from the web app with dataset ID {ds_id}.")
+        return
+    extra = {"voucher": voucher} if voucher else {}
+    run = client.autoscientist.create(
+        dataset_id=ds_id,
+        model=model_id,
+        training_method="instruction",
+        column_mapping=COLUMN_MAPPING,
+        augmentation_domain_rows=0,
+        augmentation_general_rows=0,
+        max_iterations=max_iterations,
+        **extra,
+    )
+    save_state(autoscientist_run_id=run.id, autoscientist_model=model_id)
+    print(f"\nLaunched. Run ID: {run.id} (status: {run.status}). Training continues on Adaption's servers.")
+    print("Track it with:  caffeinate -i python adaption_pipeline.py wait")
+
+
+def cmd_wait(run_id) -> None:
+    client = get_client()
+    run_id = run_id or load_state().get("autoscientist_run_id")
+    if not run_id:
+        raise SystemExit("No run id known. Usage: python adaption_pipeline.py wait RUN_ID")
+    start = time.time()
+    while True:
+        run = client.autoscientist.get(run_id)
+        print(f"[+{int(time.time() - start) // 60:>3} min] status={run.status} "
+              f"iteration={int(run.iterations_completed)}/{int(run.max_iterations)} best_win_rate={run.best_win_rate}")
+        if run.status in ("succeeded", "failed", "cancelled"):
+            break
+        time.sleep(POLL_SECONDS * 3)
+    hp = run.best_hyperparams.model_dump(exclude_none=True) if run.best_hyperparams else None
+    save_state(autoscientist_run_id=run_id, autoscientist_status=run.status, best_win_rate=run.best_win_rate,
+               iterations_completed=run.iterations_completed, autoscientist_model=run.model, best_hyperparams=hp)
+    if run.status != "succeeded":
+        raise SystemExit(f"Run ended with status {run.status}: {run.error}")
+    print(f"Finished. Best win rate: {run.best_win_rate}. Hyperparameters: {hp}")
+    if not run.download_available:
+        raise SystemExit("Run succeeded but the artifact is not downloadable yet; re-run `wait` in a minute.")
+    download_checkpoint(client, run_id)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("command", choices=["estimate", "expand", "gate", "train", "wait"])
+    ap.add_argument("run_id", nargs="?", help="AutoScientist run id (wait only; defaults to the last launched run)")
+    ap.add_argument("--similar-rows", type=int, default=600)
+    ap.add_argument("--model", default="Qwen/Qwen3.5-4B")
+    ap.add_argument("--voucher", help="hackathon / discount voucher code for AutoScientist")
+    ap.add_argument("--max-iterations", type=int, default=3)
+    ap.add_argument("--force", action="store_true", help="allow expand to run (and be charged) a second time")
+    ap.add_argument("--yes", action="store_true", help="skip confirmation prompts (spends credits!)")
+    a = ap.parse_args()
+
+    try:
+        if a.command == "estimate":
+            cmd_estimate(a.similar_rows)
+        elif a.command == "expand":
+            cmd_expand(a.similar_rows, a.force, a.yes)
+        elif a.command == "gate":
+            cmd_gate()
+        elif a.command == "train":
+            cmd_train(a.model, a.voucher, a.max_iterations, a.yes)
+        else:
+            cmd_wait(a.run_id)
+    except KeyboardInterrupt:
+        sys.exit("\nInterrupted. Remote jobs keep running; re-run the same command to resume.")
+    except Exception as e:
+        import adaption
+
+        if not isinstance(e, adaption.APIError):
+            raise
+        status = getattr(e, "status_code", None)
+        hints = {401: "API key rejected: re-create it in Settings -> API keys and re-export ADAPTION_API_KEY.",
+                 402: "Not enough credits.", 403: "Not permitted for this account/organisation.",
+                 400: "Request rejected (e.g. Expand not enabled for your organisation?). "
+                      "Try the web-app flow, or `--similar-rows 0`."}
+        sys.exit(f"Adaption API error {status}: {getattr(e, 'message', e)}\n{hints.get(status, '')}")
+
+
+if __name__ == "__main__":
+    main()

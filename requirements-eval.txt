@@ -1,0 +1,6 @@
+# GPU evaluation only (Kaggle notebook). Qwen3.5 needs a recent transformers release.
+transformers>=5.2
+peft>=0.17
+accelerate
+scipy
+torch
