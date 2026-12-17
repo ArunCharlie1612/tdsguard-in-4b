@@ -43,6 +43,8 @@ def main():
     ap.add_argument("--base-model", default="Qwen/Qwen3.5-2B")
     ap.add_argument("--github-repo", default="tdsguard-in-4b", help="name of the GitHub repository")
     ap.add_argument("--viz-url", default="")
+    ap.add_argument("--adaptive-gain", default="",
+                    help="Adaptive Data gain shown in the Adaption app; write it with '=' like --adaptive-gain=-12.0%%")
     ap.add_argument("--kaggle-notebook-url", default="")
     ap.add_argument("--linkedin-url", default="")
     ap.add_argument("--run-id", help="override the AutoScientist run id from the saved state")
@@ -60,6 +62,9 @@ def main():
     rows = a.clean_rows or st.get("final_rows") or (sum(1 for _ in open(FINAL_FILE)) if os.path.exists(FINAL_FILE) else "n/a")
     kept, total = st.get("kept_expanded"), st.get("total_expanded")
     gate_note = f"{kept} of {total} Adaption-expanded rows passed the gate" if kept is not None else "expanded rows were gated"
+    if a.adaptive_gain:
+        gate_note += (f"; the Adaption app reported an Adaptive Data gain of {a.adaptive_gain} for this run, so verified seed "
+                      "labels remain the ground truth and Expand rows are used only after the deterministic gate")
 
     b, d = load_json("summary_base.json"), load_json("summary_adapted.json")
     for s in (b, d):

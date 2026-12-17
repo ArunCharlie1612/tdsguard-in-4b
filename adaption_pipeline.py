@@ -154,7 +154,14 @@ def upload_cached(client, path: str, key: str, for_training: bool = False) -> st
     print(f"Uploading {path} ...")
     if for_training:
         ds_id = upload_for_training(client, path)
-        wait_ingestion(client, ds_id, accept=DONE_STATUSES, timeout=300)
+        try:
+            wait_ingestion(client, ds_id, accept=DONE_STATUSES, timeout=300)
+        except TimeoutError as e:
+            raise SystemExit(
+                f"{e}\nThe file IS uploaded (dataset {ds_id}). Finish in the Adaption app: Data & AutoScientist Runs -> "
+                "that dataset -> Configure (prompt -> prompt, completion -> completion, no adaptation), then AutoScientist -> "
+                "Configure (Qwen3.5-2B, domain/diversity expansion 0, 2 iterations) -> Launch. "
+                "Afterwards run: python adaption_pipeline.py wait RUN_ID")
     else:
         ds_id = client.datasets.upload_file(path).dataset_id
         wait_ingestion(client, ds_id, accept=DONE_STATUSES | NEEDS_INPUT_STATUSES)
