@@ -52,7 +52,7 @@ if key:
 
         ids = [m.id for m in Adaption().autoscientist.list_models().models]
         report(True, "API key accepted by Adaption")
-        report(any("qwen3.5-4b" in i.lower() for i in ids), "Qwen3.5-4B offered by AutoScientist",
+        report(any("qwen3.5-2b" in i.lower() for i in ids), "Qwen3.5-2B offered by AutoScientist",
                f"use one of: {ids}")
     except Exception as e:
         report(False, f"API key accepted by Adaption ({type(e).__name__})", "re-create the key and re-export it")

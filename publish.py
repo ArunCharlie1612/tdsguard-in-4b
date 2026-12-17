@@ -36,7 +36,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--hf-user", required=True)
     ap.add_argument("--kaggle-user", required=True)
-    ap.add_argument("--base-model", default="Qwen/Qwen3.5-4B")
+    ap.add_argument("--base-model", default="Qwen/Qwen3.5-2B")
     ap.add_argument("--skip-hf", action="store_true")
     ap.add_argument("--skip-kaggle", action="store_true")
     a = ap.parse_args()

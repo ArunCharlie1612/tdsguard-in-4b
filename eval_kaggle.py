@@ -17,7 +17,7 @@ from scipy.stats import binomtest
 
 from tds_engine import compute_tds, grounding_guard, parse_model_json, validate_extraction
 
-DEFAULT_BASE = "Qwen/Qwen3.5-4B"
+DEFAULT_BASE = "Qwen/Qwen3.5-2B"
 
 
 def load_model(base_model: str, adapter, dtype_name: str):

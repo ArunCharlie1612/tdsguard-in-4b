@@ -1,8 +1,10 @@
-# TDSGuard-IN-4B
+# TDSGuard-IN
 
-Offline FY 2026-27 Indian TDS auditor. A Qwen3.5-4B LoRA (trained with Adaption AutoScientist) extracts a strict
+Offline FY 2026-27 Indian TDS auditor. A Qwen3.5 LoRA (the submitted run uses Qwen3.5-2B, trained with Adaption
+AutoScientist) extracts a strict
 7-key JSON from vendor invoices / AP messages; a deterministic engine ([tds_engine.py](tds_engine.py)) grounds the
 extraction in the source text and computes the Income-tax Act 2025 s.393 section, payment code, rate and TDS.
+(The repository keeps its original name, `tdsguard-in-4b`; the base model is selectable with `--model` / `--base-model`.)
 
 > Research prototype for AP triage, not tax advice. Data is synthetic. Statutory tables must be verified against
 > official sources before real use.

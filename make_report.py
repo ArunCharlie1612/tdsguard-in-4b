@@ -4,7 +4,7 @@ Inputs: summary_base.json, summary_adapted.json, predictions_base.jsonl, predict
 (from eval_kaggle.py) and data/adaption_state.json (written by adaption_pipeline.py).
 
     python make_report.py --hf-user NAME --kaggle-user NAME --github-user NAME \
-        [--viz-url URL] [--kaggle-notebook-url URL] [--linkedin-url URL] [--base-model Qwen/Qwen3.5-4B]
+        [--viz-url URL] [--kaggle-notebook-url URL] [--linkedin-url URL] [--base-model Qwen/Qwen3.5-2B]
 
 Outputs: best-checkpoint/README.md (model card) and SUBMISSION.md (form fields + LinkedIn text).
 """
@@ -40,7 +40,8 @@ def main():
     ap.add_argument("--hf-user", required=True)
     ap.add_argument("--kaggle-user", required=True)
     ap.add_argument("--github-user", required=True)
-    ap.add_argument("--base-model", default="Qwen/Qwen3.5-4B")
+    ap.add_argument("--base-model", default="Qwen/Qwen3.5-2B")
+    ap.add_argument("--github-repo", default="tdsguard-in-4b", help="name of the GitHub repository")
     ap.add_argument("--viz-url", default="")
     ap.add_argument("--kaggle-notebook-url", default="")
     ap.add_argument("--linkedin-url", default="")
@@ -76,7 +77,7 @@ def main():
     hf = f"https://huggingface.co/{a.hf_user}/{name}-lora"
     hf_data = f"https://huggingface.co/datasets/{a.hf_user}/tdsguard-in-fy26-27-data"
     kg = f"https://www.kaggle.com/models/{a.kaggle_user}/{name}"
-    gh = f"https://github.com/{a.github_user}/{name}"
+    gh = f"https://github.com/{a.github_user}/{a.github_repo}"
     n = b["n"]
 
     table = (

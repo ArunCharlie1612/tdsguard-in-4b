@@ -41,7 +41,7 @@ FAILED_STATUSES = {"failed", "error", "cancelled"}
 NEEDS_INPUT_STATUSES = {"awaiting_input", "awaiting_column_selection"}
 
 PAN_LIKE = re.compile(r"\b[A-Z]{5}[0-9]{4}[A-Z]\b")
-LDC_MENTION = re.compile(r"lower deduction|section 197|u/s 197", re.IGNORECASE)
+LDC_MENTION = re.compile(r"\bldc\b|lower deduction|section 197|u/s 197|197 cert", re.IGNORECASE)
 
 
 def get_client():
@@ -229,17 +229,95 @@ def num_str(v) -> str:
     return str(int(v)) if float(v).is_integer() else f"{v:.2f}".rstrip("0").rstrip(".")
 
 
+def ws(s: str) -> str:
+    return re.sub(r"\s+", " ", s).strip().lower()
+
+
+def extract_doc(prompt: str) -> str:
+    """Text after the 'Document:' marker (newline or space follows it), or '' when the marker is missing."""
+    i = prompt.find("Document:")
+    return prompt[i + len("Document:"):].strip() if i >= 0 else ""
+
+
+def quote_lines_grounded(doc: str, quote: str) -> bool:
+    """Every line of a (possibly multi-line) evidence quote must appear verbatim in the document."""
+    d = ws(doc)
+    lines = [ws(x) for x in quote.split("\n") if x.strip()]
+    return bool(lines) and all(x in d for x in lines)
+
+
+# A legacy section named in the document fixes which payment categories are plausible.
+SECTION_MENTION = re.compile(r"\b194\s*-?\s*([CHIJT])\b(?:\s*\(\s*([ab])\s*\))?", re.IGNORECASE)
+SECTION_ALLOWED = {
+    ("C", ""): {"contractor_work"},
+    ("H", ""): {"commission_brokerage"},
+    ("I", "a"): {"rent_machinery"},
+    ("I", "b"): {"rent_property"},
+    ("I", ""): {"rent_machinery", "rent_property"},
+    ("J", "a"): {"technical_services"},
+    ("J", "b"): {"professional_services", "director_fees"},
+    ("J", ""): {"technical_services", "professional_services", "director_fees"},
+    ("T", ""): {"partner_remuneration"},
+}
+_NEAR = r"\w*[^.\n]{0,60}"
+_MACH = r"machine|equipment|crane|generator|dg set|forklift|plant|vehicle|server|chiller|lathe|lift"
+_PROP = r"office|premises|building|godown|warehouse|showroom|floor|shop|space|cabin|property|flat|apartment|land|suite"
+CATEGORY_CUES = {k: re.compile(v, re.IGNORECASE) for k, v in {
+    "contractor_work": r"contract|labou?r|manpower|housekeeping|security services|fabricat|civil|paint|repair|"
+                       r"maintenance work|transport|freight|logistic|printing|packag|catering|canteen|erection|"
+                       r"install|construction|job[- ]?work|supply of|digiti[sz]|scanning|cleaning|loading|courier|"
+                       r"advertis|work order",
+    "commission_brokerage": r"commission|brokerage|referral|agent",
+    "rent_machinery": rf"(rent|lease|hire){_NEAR}({_MACH})|({_MACH}){_NEAR}(rent|lease|hire)",
+    "rent_property": rf"(rent|lease){_NEAR}({_PROP})|({_PROP}){_NEAR}(rent|lease)",
+    "technical_services": r"software|cloud|devops|\bapi\b|server|kubernetes|pipeline|database|\berp\b|migration|"
+                          r"\bit support|technical|engineering|network|cyber|patch|hosting|infrastructure|testing|"
+                          r"integration|automation|\bivr\b|call[- ]cent|saas|development|coding",
+    "professional_services": r"audit|legal|advocate|advis|consult|architect|chartered|\bca\b|certif|litigation|tax|"
+                             r"accounting|valuation|attorney|counsel|opinion|design|medical|doctor|recruit|retainer",
+    "director_fees": r"director|sitting fee|board meeting",
+    "partner_remuneration": r"partner|remuneration|interest on capital",
+}.items()}
+
+
+def category_consistency(doc: str, cat: str):
+    """None when the label is plausible for this text, else a short reason."""
+    mentions = {(m.group(1).upper(), (m.group(2) or "").lower() if m.group(1).upper() in "IJ" else "")
+                for m in SECTION_MENTION.finditer(doc)}
+    if mentions:
+        return None if all(cat in SECTION_ALLOWED[m] for m in mentions) else "section_conflict"
+    return None if CATEGORY_CUES[cat].search(doc) else "category_unverifiable"
+
+
+def doc_ldc_rate(doc: str):
+    """The Section 197 lower-deduction rate stated in the text (a % on a line that mentions LDC), else None."""
+    for m in re.finditer(r"(\d+(?:\.\d+)?)\s*%", doc):
+        before = doc[max(0, m.start() - 80):m.start()].rsplit("\n", 1)[-1]
+        if LDC_MENTION.search(before) and not re.search(r"gst", before[-25:], re.IGNORECASE):
+            return float(m.group(1))
+    return None
+
+
 def label_consistency(doc: str, p: dict) -> list:
     """Cheap deterministic checks that catch LLM-generated labels the schema/grounding checks miss."""
     issues = []
     norm = doc.replace(",", "")
-    if p["gst_amount_inr"] > 0 and num_str(p["base_amount_inr"] + p["gst_amount_inr"]) not in norm:
-        issues.append("total_mismatch")
-    if p["prior_fy_paid_inr"] > 0 and num_str(p["prior_fy_paid_inr"]) not in norm:
+    base, gst, prior, ldc = p["base_amount_inr"], p["gst_amount_inr"], p["prior_fy_paid_inr"], p["ldc_rate_pct"]
+    if gst > 0:
+        if num_str(gst) not in norm:
+            issues.append("gst_ungrounded")
+        # if (base - gst) is itself stated in the text, the labelled base is really the GST-inclusive gross
+        if base > gst and num_str(base - gst) in norm:
+            issues.append("base_includes_gst")
+    if prior > 0 and num_str(prior) not in norm:
         issues.append("prior_ungrounded")
     if p["pan"] is None and PAN_LIKE.search(doc):
         issues.append("missed_pan")
-    if bool(LDC_MENTION.search(doc)) != (p["ldc_rate_pct"] is not None):
+    doc_rate = doc_ldc_rate(doc)
+    if ldc is None:
+        if doc_rate is not None:
+            issues.append("missed_ldc")
+    elif doc_rate is None or abs(doc_rate - ldc) > 1e-9:
         issues.append("ldc_mismatch")
     return issues
 
@@ -260,7 +338,7 @@ def cmd_gate() -> str:
                 kept.append({"prompt": row["prompt"], "completion": row["completion"]})
     n_seeds = len(kept)
 
-    stats = Counter()
+    stats, reasons = Counter(), Counter()
     if os.path.exists(EXPANDED_FILE):
         with open(EXPANDED_FILE, encoding="utf-8") as f:
             for line in f:
@@ -269,11 +347,11 @@ def cmd_gate() -> str:
                 stats["total_expanded"] += 1
                 row = json.loads(line)
                 prompt = next((row[n] for n in ("enhanced_prompt", "prompt", "original_prompt")
-                               if isinstance(row.get(n), str) and "Document:\n" in row[n]), "")
-                if not prompt:
+                               if isinstance(row.get(n), str) and "Document:" in row[n]), "")
+                doc = extract_doc(prompt)
+                if not doc:
                     stats["rejected_format"] += 1
                     continue
-                doc = prompt.split("Document:\n", 1)[1].strip()
                 # Re-anchor on the canonical blueprint so train and eval prompt formats match exactly.
                 prompt = f"{SYSTEM_BLUEPRINT}\n\nDocument:\n{doc}"
                 parsed = parse_model_json(pick(row, "enhanced_completion", "completion"))
@@ -281,11 +359,20 @@ def cmd_gate() -> str:
                 if not ok:
                     stats["rejected_schema"] += 1
                     continue
-                if not grounding_guard(doc, parsed)[0]:
+                g_ok, g_issues = grounding_guard(doc, parsed)
+                if not g_ok and not (g_issues == ["ungrounded_quote"] and quote_lines_grounded(doc, parsed["evidence_quote"])):
                     stats["rejected_grounding"] += 1
+                    reasons.update(g_issues)
                     continue
-                if label_consistency(doc, parsed):
+                issues = label_consistency(doc, parsed)
+                if issues:
                     stats["rejected_label_consistency"] += 1
+                    reasons.update(issues)
+                    continue
+                why = category_consistency(doc, parsed["payment_category"])
+                if why:
+                    stats["rejected_category"] += 1
+                    reasons[why] += 1
                     continue
                 grams = ngrams(doc)
                 leaks = bool(grams) and any(len(grams & hg) / max(1, len(grams | hg)) > 0.35 for hg in holdout_grams)
@@ -304,6 +391,7 @@ def cmd_gate() -> str:
 
     cats = Counter(json.loads(r["completion"])["payment_category"] for r in kept)
     print("Quality gate:", json.dumps(dict(stats), indent=2))
+    print("Rejection reasons:", dict(reasons.most_common()))
     print(f"Final training set: {FINAL_FILE} = {n_seeds} verified seeds + {stats['kept_expanded']} expanded = {len(kept)} rows")
     print("Class balance:", dict(sorted(cats.items())))
     save_state(final_rows=len(kept), kept_expanded=stats["kept_expanded"], total_expanded=stats["total_expanded"])
@@ -403,9 +491,9 @@ def main() -> None:
     ap.add_argument("command", choices=["estimate", "expand", "gate", "train", "wait"])
     ap.add_argument("run_id", nargs="?", help="AutoScientist run id (wait only; defaults to the last launched run)")
     ap.add_argument("--similar-rows", type=int, default=600)
-    ap.add_argument("--model", default="Qwen/Qwen3.5-4B")
+    ap.add_argument("--model", default="Qwen/Qwen3.5-2B")
     ap.add_argument("--voucher", help="hackathon / discount voucher code for AutoScientist")
-    ap.add_argument("--max-iterations", type=int, default=3)
+    ap.add_argument("--max-iterations", type=int, default=2)
     ap.add_argument("--force", action="store_true", help="allow expand to run (and be charged) a second time")
     ap.add_argument("--yes", action="store_true", help="skip confirmation prompts (spends credits!)")
     a = ap.parse_args()
