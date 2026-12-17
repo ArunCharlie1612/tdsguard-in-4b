@@ -45,6 +45,10 @@ LDC_MENTION = re.compile(r"\bldc\b|lower deduction|section 197|u/s 197|197 cert"
 
 
 def get_client():
+    if not os.environ.get("ADAPTION_API_KEY") and sys.stdin.isatty():
+        import getpass
+
+        os.environ["ADAPTION_API_KEY"] = getpass.getpass("Paste your Adaption API key (input is hidden): ").strip()
     if not os.environ.get("ADAPTION_API_KEY"):
         raise SystemExit(
             "ADAPTION_API_KEY is not set.\n"
@@ -524,8 +528,10 @@ def main() -> None:
         if not isinstance(e, adaption.APIError):
             raise
         status = getattr(e, "status_code", None)
-        hints = {401: "API key rejected: re-create it in Settings -> API keys and re-export ADAPTION_API_KEY.",
-                 402: "Not enough credits.", 403: "Not permitted for this account/organisation.",
+        hints = {401: "API key rejected: re-create it in Settings -> API keys and enter the new one.",
+                 402: "Not enough credits.",
+                 403: "Not permitted. If the message says 'Invalid token', the API key is wrong or was rotated: "
+                      "create a new one in Settings -> API keys and enter it.",
                  400: "Request rejected (e.g. Expand not enabled for your organisation?). "
                       "Try the web-app flow, or `--similar-rows 0`."}
         sys.exit(f"Adaption API error {status}: {getattr(e, 'message', e)}\n{hints.get(status, '')}")
