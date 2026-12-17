@@ -135,7 +135,7 @@ def upload_for_training(client, path: str) -> str:
     """
     import adaption
 
-    attempts = [("passthrough", COLUMN_MAPPING), ("passthrough", None), ("raw", COLUMN_MAPPING)]
+    attempts = [("raw", COLUMN_MAPPING), ("passthrough", COLUMN_MAPPING), ("passthrough", None)]
     last_error = None
     for mode, mapping in attempts:
         kwargs = {"processing_mode": mode}
@@ -430,6 +430,33 @@ def download_checkpoint(client, run_id: str) -> None:
         print("WARNING: no adapter_config.json found. This may not be a LoRA adapter; check the file list above.")
 
 
+def launch_run(client, ds_id: str, model_id: str, voucher, max_iterations: int):
+    """Start AutoScientist.
+
+    A raw upload stores canonical column names, so naming 'prompt'/'completion' is rejected: let the platform
+    infer the columns first, then try the canonical names. A rejected request starts nothing and costs nothing.
+    """
+    import adaption
+
+    base = dict(dataset_id=ds_id, model=model_id, training_method="instruction", augmentation_domain_rows=0,
+                augmentation_general_rows=0, max_iterations=max_iterations,
+                idempotency_key=f"tdsguard-{ds_id}-{model_id.replace('/', '_')}")  # re-running never double-launches
+    if voucher:
+        base["voucher"] = voucher
+    mappings = [None, {"prompt": "original_prompt", "completion": "original_completion"}, COLUMN_MAPPING]
+    last_error = None
+    for mapping in mappings:
+        kwargs = dict(base, **({"column_mapping": mapping} if mapping else {}))
+        try:
+            return client.autoscientist.create(**kwargs)
+        except adaption.BadRequestError as e:
+            if "column" not in str(getattr(e, "message", e)).lower():
+                raise
+            print(f"  launch with column_mapping={mapping} rejected: {getattr(e, 'message', e)}")
+            last_error = e
+    raise last_error
+
+
 def cmd_train(model_id: str, voucher, max_iterations: int, yes: bool) -> None:
     if not os.path.exists(FINAL_FILE):
         raise SystemExit(f"{FINAL_FILE} not found. Run: python adaption_pipeline.py gate")
@@ -457,17 +484,7 @@ def cmd_train(model_id: str, voucher, max_iterations: int, yes: bool) -> None:
     if not confirm(f"Launch AutoScientist on {model_id} (zero extra augmentation, max_iterations={max_iterations}).", yes):
         print(f"Not launched. You can launch from the web app with dataset ID {ds_id}.")
         return
-    extra = {"voucher": voucher} if voucher else {}
-    run = client.autoscientist.create(
-        dataset_id=ds_id,
-        model=model_id,
-        training_method="instruction",
-        column_mapping=COLUMN_MAPPING,
-        augmentation_domain_rows=0,
-        augmentation_general_rows=0,
-        max_iterations=max_iterations,
-        **extra,
-    )
+    run = launch_run(client, ds_id, model_id, voucher, max_iterations)
     save_state(autoscientist_run_id=run.id, autoscientist_model=model_id)
     print(f"\nLaunched. Run ID: {run.id} (status: {run.status}). Training continues on Adaption's servers.")
     print("Track it with:  caffeinate -i python adaption_pipeline.py wait")
@@ -532,8 +549,7 @@ def main() -> None:
                  402: "Not enough credits.",
                  403: "Not permitted. If the message says 'Invalid token', the API key is wrong or was rotated: "
                       "create a new one in Settings -> API keys and enter it.",
-                 400: "Request rejected (e.g. Expand not enabled for your organisation?). "
-                      "Try the web-app flow, or `--similar-rows 0`."}
+                 400: "Request rejected: read the message above (it names what the server did not accept)."}
         sys.exit(f"Adaption API error {status}: {getattr(e, 'message', e)}\n{hints.get(status, '')}")
 
 
